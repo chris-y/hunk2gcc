@@ -1,5 +1,5 @@
-CC = gcc -m32
-CFLAGS = -g -O2 -Wall -I../target/os-include
+CC = gcc
+CFLAGS = -g -O2 -Wall -D_FILE_OFFSET_BITS=64 -I../target/os-include
 
 BINS = hunk2aout
 

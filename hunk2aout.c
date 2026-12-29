@@ -26,7 +26,7 @@
  *			   Now, when are multiple hunks supported ? ;-)
  * V2.0  97-03-01  fnf     Change name to hunk2aout, apply patch from
  *			   Hans Verkuil, use standard AmigaOS versioning.
- *
+ * V2.1  26-12-29  Chris Young / Claude  AI-assisted endian fixes
  * This is free software. This means that I don't care what you do with it
  * as long as you don't claim you wrote it. If you enhance it, please
  * send me your diffs! 
@@ -68,7 +68,7 @@
 #define DP(a)
 #endif
 
-char *version_tag = "\0$VER: hunk2aout 2.0 (1.3.97)\r\n";
+char *version_tag = "\0$VER: hunk2aout 2.1 (29.12.2026)\r\n";
 
 static uint32_t *file_buf = 0;
 
@@ -123,6 +123,34 @@ static void next_hunk(uint32_t **hp)
   *hp += 1 + GETLONG(**hp);
 }
 
+
+/* Section contents stay in the target's big-endian byte order, so swap around
+ * the addition. size is log2 of the width in bytes, as in struct reloc.
+ */
+static void add_be (uint8_t *p, int size, uint32_t delta)
+{
+  uint32_t l;
+  uint16_t w;
+
+  switch (size)
+  {
+    case 2:
+      memcpy (&l, p, sizeof (l));
+      l = PUTLONG(GETLONG(l) + delta);
+      memcpy (p, &l, sizeof (l));
+      break;
+
+    case 1:
+      memcpy (&w, p, sizeof (w));
+      w = PUTWORD(GETWORD(w) + delta);
+      memcpy (p, &w, sizeof (w));
+      break;
+
+    case 0:
+      *p += delta;
+      break;
+  }
+}
 
 /* save a lot of space for duplicate string, that all say "only.. with size.. */
 static void limit_hunk (char *hunk_name)
@@ -432,7 +460,7 @@ static void digest_objfile (uint32_t **file_pptr, uint32_t *max_fp)
 
       case HUNK_BSS:
         DP(("HUNK_BSS, size = $%x\n", GETLONG(file_ptr[0]) << 2));
-        is_chip = HUNK_ATTRIBUTE(file_ptr[-1]) == HUNK_ATTR_CHIP;
+        is_chip = HUNK_ATTRIBUTE(GETLONG(file_ptr[-1])) == HUNK_ATTR_CHIP;
         if (GETLONG(file_ptr[0]))
         {
           /* only accept one bss hunk with size != 0 */
@@ -507,7 +535,7 @@ static void digest_objfile (uint32_t **file_pptr, uint32_t *max_fp)
             case EXT_RES:
               add_symbol (&symbol_tab, hunk_num-1,
                   GETLONG(file_ptr[0]),
-                  file_ptr[1+(GETLONG(file_ptr[0]) & 0xffffff)], 
+                  GETLONG(file_ptr[1+(GETLONG(file_ptr[0]) & 0xffffff)]), 
                   (char *)&file_ptr[1]);
               file_ptr += 2+(GETLONG(file_ptr[0]) & 0xffffff);
               break;
@@ -516,12 +544,12 @@ static void digest_objfile (uint32_t **file_pptr, uint32_t *max_fp)
               /* first define the common symbol, then add the relocs */
               add_symbol (&symbol_tab, hunk_num-1,
                   GETLONG(file_ptr[0]), 
-                  file_ptr[1+(GETLONG(file_ptr[0]) & 0xffffff)],
+                  GETLONG(file_ptr[1+(GETLONG(file_ptr[0]) & 0xffffff)]),
                   (char *)&file_ptr[1]);
               file_ptr += 2+(GETLONG(file_ptr[0]) & 0xffffff);
 
               /* now the references, translated into relocs */
-              for (n = file_ptr[0]; n--; )
+              for (n = GETLONG(file_ptr[0]); n; n--)
                 add_reloc (&reloc_tab, hunk_num - 1, -1, GETLONG(file_ptr[n]),
                     2, 0, 0, symbol_tab.i - 1);
               next_hunk (&file_ptr);
@@ -704,20 +732,7 @@ static void emit_aout_file (int fd, void *text, void *data, void *chip_data,
 
       /* I really don't know how much sense non-long relocs make here,
        * but it's easy to support, so .. ;-) */
-      switch (r->size)
-      {
-        case 2:
-          *(long *)(base_hunk + r->offset)  += (long)offset;
-          break;
-
-        case 1:
-          *(short *)(base_hunk + r->offset) += (short)offset;
-          break;
-
-        case 0:
-          *(char *)(base_hunk + r->offset)  += (char)offset;
-          break;
-      }
+      add_be ((uint8_t *)base_hunk + r->offset, r->size, offset);
 
       r->to_hunk = htype[r->to_hunk] & ~N_EXT;
     }
@@ -815,13 +830,13 @@ static void emit_aout_file (int fd, void *text, void *data, void *chip_data,
 
     if (r->to_hunk == N_DATA) {
       if (r->size == 2)
-        *(uint32_t *)(core_addr + rel.r_address - delta) += hdr->a_text;
+        add_be (core_addr + rel.r_address - delta, 2, hdr->a_text);
       else
         fprintf (stderr, "%s reloc into N_DATA, what should I do?\n",
             r->size == 1 ? "Short" : "Byte");
     } else if (r->to_hunk == N_BSS) {
       if (r->size == 2)
-        *(uint32_t *)(core_addr + rel.r_address - delta) += hdr->a_text + hdr->a_data;
+        add_be (core_addr + rel.r_address - delta, 2, hdr->a_text + hdr->a_data);
       else
         fprintf (stderr, "%s reloc into N_BSS, what should I do?\n",
             r->size == 1 ? "Short" : "Byte");
@@ -862,8 +877,18 @@ static void emit_aout_file (int fd, void *text, void *data, void *chip_data,
     rel.r_jmptable = /* rel.r_relative = */ 0;
 
     DP(("r68: %s reloc\n", (r->from_hunk == N_TEXT) ? "text" : "data"));
-    add_table ((r->from_hunk == N_TEXT) ? & text_relocs : & data_relocs,
-        &rel);
+    {
+      /* m68k bitfield order: symbolnum:24 pcrel:1 length:2 extern:1
+       * baserel:1 jmptable:1 pad:2, starting at the most significant bit */
+      uint32_t out[2];
+
+      out[0] = PUTLONG(rel.r_address);
+      out[1] = PUTLONG(((uint32_t)rel.r_symbolnum << 8) |
+          (rel.r_pcrel << 7) | (rel.r_length << 5) | (rel.r_extern << 4) |
+          (rel.r_baserel << 3) | (rel.r_jmptable << 2));
+      add_table ((r->from_hunk == N_TEXT) ? & text_relocs : & data_relocs,
+          out);
+    }
   }
 
   DP(("r68: #tr = %d, #dr = %d\n", text_relocs.i, data_relocs.i));
@@ -886,9 +911,15 @@ static void emit_aout_file (int fd, void *text, void *data, void *chip_data,
   }
 
   /* oky, fill out the rest of the header and dump everything */
-  hdr->a_syms = symbol_tab->i * sizeof (struct nlist);
+  hdr->a_syms = symbol_tab->i * sizeof (struct symbol);
   hdr->a_trsize = text_relocs.i * sizeof (struct relocation_info);
   hdr->a_drsize = data_relocs.i * sizeof (struct relocation_info);
+  for (i = 0, s = (struct symbol *)symbol_tab->base; i < symbol_tab->i; i++, s++)
+  {
+    s->name     = PUTLONG(s->name);
+    s->hunk_num = PUTWORD(s->hunk_num);
+    s->value    = PUTLONG(s->value);
+  }
   if(!str_table) stralloc (0);
   *(uint32_t *)str_table = PUTLONG(strtab_index);
   {
