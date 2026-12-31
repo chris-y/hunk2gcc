@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -g -O2 -Wall -D_FILE_OFFSET_BITS=64 -I../target/os-include
+CFLAGS = -g -O2 -Wall -D_FILE_OFFSET_BITS=64 -I../ndk/NDK3.2/Include_H/
 
 BINS = hunk2aout
 
